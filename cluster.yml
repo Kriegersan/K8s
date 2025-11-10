@@ -1,0 +1,14 @@
+- name: 1. Setup Common Prerequisites on all nodes
+  hosts: k8s_cluster
+  roles:
+    - role: common
+
+- name: 2. Setup Kubernetes Master node
+  hosts: masters
+  roles:
+    - role: master
+
+- name: 3. Setup Kubernetes Worker nodes
+  hosts: workers
+  roles:
+    - role: worker

@@ -1,0 +1,117 @@
+---
+- name: Print OS version
+  ansible.builtin.debug:
+    msg: "Running on {{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+- name: Fail if not on RHEL 9
+  ansible.builtin.fail:
+    msg: "This playbook is designed for RHEL 9. You are on {{ ansible_distribution }}."
+  when: "ansible_distribution_major_version != '9'"
+
+- name: Disable Swap
+  ansible.builtin.command: swapoff -a
+  changed_when: false
+
+- name: Remove swap from /etc/fstab
+  ansible.posix.mount:
+    name: swap
+    fstype: swap
+    state: absent
+
+- name: Load kernel module - overlay
+  community.general.modprobe:
+    name: overlay
+    state: present
+
+- name: Load kernel module - br_netfilter
+  community.general.modprobe:
+    name: br_netfilter
+    state: present
+
+- name: Create kernel modules load file for reboot persistence
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k8s.conf
+    content: |
+      overlay
+      br_netfilter
+    mode: '0644'
+
+- name: Set kernel parameters for Kubernetes
+  ansible.posix.sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/99-kubernetes-cri.conf
+    state: present
+    reload: yes
+  loop:
+    - { name: 'net.bridge.bridge-nf-call-iptables', value: '1' }
+    - { name: 'net.ipv4.ip_forward', value: '1' }
+    - { name: 'net.bridge.bridge-nf-call-ip6tables', value: '1' }
+
+- name: Set SELinux to permissive
+  ansible.posix.selinux:
+    policy: targeted
+    state: permissive
+  notify: Reboot node
+
+- name: Add Kubernetes repository
+  ansible.builtin.yum_repository:
+    name: kubernetes
+    description: Kubernetes
+    baseurl: https://pkgs.k8s.io/core:/stable:/v1.30/rpm/
+    gpgkey: https://pkgs.k8s.io/core:/stable:/v1.30/rpm/repodata/repomd.xml.key
+    gpgcheck: yes
+    repo_gpgcheck: yes
+    enabled: yes
+
+- name: Add CRI-O repository (RHEL 9)
+  ansible.builtin.yum_repository:
+    name: crio
+    description: CRI-O
+    baseurl: https://cbs.centos.org/repos/sig-paas-crio-3.0-rhel9-main/x86_64/os/
+    gpgkey: https://cbs.centos.org/repos/sig-paas-crio-3.0-rhel9-main/x86_64/os/repodata/repomd.xml.key
+    gpgcheck: no # Key seems to be for repomd only
+    repo_gpgcheck: no
+    enabled: yes
+
+- name: Install CRI-O and Kubernetes packages
+  ansible.builtin.dnf:
+    name:
+      - crio
+      - kubelet
+      - kubeadm
+      - kubectl
+    state: present
+    disable_excludes: kubernetes
+
+- name: Enable and start crio
+  ansible.builtin.systemd_service:
+    name: crio
+    state: started
+    enabled: yes
+
+- name: Enable and start kubelet
+  ansible.builtin.systemd_service:
+    name: kubelet
+    state: started
+    enabled: yes
+
+- name: Pull container images needed for kubeadm
+  ansible.builtin.command: kubeadm config images pull --cri-socket=unix:///var/run/crio/crio.sock
+  changed_when: false
+
+- name: Flush handlers to force reboot if SELinux was changed
+  ansible.builtin.meta: flush_handlers
+
+  # Handlers are defined here instead of a separate file for simplicity
+- name: Reboot node
+  ansible.builtin.reboot:
+    msg: "Rebooting node to apply SELinux changes"
+    connect_timeout: 5
+    reboot_timeout: 300
+    pre_reboot_delay: 0
+    post_reboot_delay: 30
+    test_command: whoami
+  when: "ansible_distribution != 'Windows'"
+  handlers:
+    - listen: Reboot node
